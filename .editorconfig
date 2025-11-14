@@ -1,0 +1,20 @@
+root = true
+
+[*]
+indent_style = space
+indent_size = 4
+end_of_line = crlf
+charset = utf-8
+trim_trailing_whitespace = false
+insert_final_newline = false
+
+# 全局默认 120
+max_line_length = 120
+
+[*.py]
+# Python 用 88（black 默认）
+max_line_length = 88
+
+[*.md]
+# Markdown 不限制
+max_line_length = off
