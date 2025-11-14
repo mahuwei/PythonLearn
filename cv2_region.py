@@ -62,6 +62,11 @@ display_img = base_img.copy()
 img_points = []  # [(u,v), ...]
 world_points = []  # [(X,Y), ...] 与 img_points 一一对应
 homography = None  # image->world 3x3
+use_ransac = False  # 是否使用RANSAC估计单应性
+reproj_error_mean = None  # 平均重投影误差
+birdview_scale = None  # 鸟瞰图缩放比例(像素/世界单位)
+birdview_margin = 10  # 鸟瞰图边界留白像素
+birdview_size = None  # (w,h) 缓存
 dragging = False
 box_start = None
 box_end = None
@@ -142,7 +147,11 @@ def draw_status():
     )
     status_lines.append(f"[点数] 已采集 {len(img_points)} 个图像点")
     if homography is not None:
-        status_lines.append("[H] Ready")
+        method = "RANSAC" if use_ransac else "Direct"
+        err_txt = (
+            f" | Err={reproj_error_mean:.3f}" if reproj_error_mean is not None else ""
+        )
+        status_lines.append(f"[H] Ready ({method}){err_txt}")
     else:
         status_lines.append("[H] Not computed")
     if box_start and box_end:
@@ -249,8 +258,8 @@ def mouse_callback(event, x, y, flags, param):
 
 
 def input_world_points():
-    """为已采集图像点输入世界坐标。"""
-    global world_points, homography
+    """为已采集图像点输入世界坐标并计算单应性。"""
+    global world_points, homography, reproj_error_mean
     if len(img_points) < 4:
         print("[ERROR] 至少需要 4 个点。")
         return
@@ -276,12 +285,33 @@ def input_world_points():
     # 计算单应性: image -> world
     img_mat = np.array(img_points, dtype=np.float64)
     world_mat = np.array(world_points, dtype=np.float64)
-    H, mask = cv2.findHomography(img_mat, world_mat, 0)
+    method_flag = cv2.RANSAC if use_ransac else 0
+    H, mask = cv2.findHomography(img_mat, world_mat, method_flag, 3.0)
     if H is None:
         print("[ERROR] 单应性计算失败。")
     else:
         homography = H
         print("[INFO] 单应性计算完成。Homography:\n", homography)
+        compute_reprojection_error()
+
+
+def compute_reprojection_error():
+    """计算所有图像点经单应性映射到世界坐标的误差(与输入世界点对比)。"""
+    global reproj_error_mean
+    if homography is None or not img_points or not world_points:
+        reproj_error_mean = None
+        return
+    img_mat = np.array(img_points, dtype=np.float64)
+    world_mat = np.array(world_points, dtype=np.float64)
+    ones = np.ones((img_mat.shape[0], 1))
+    pts_h = np.hstack([img_mat, ones])  # (N,3)
+    world_proj_h = (homography @ pts_h.T).T  # (N,3)
+    # 归一化
+    world_proj = world_proj_h[:, :2] / world_proj_h[:, 2:3]
+    diff = world_proj - world_mat
+    errs = np.linalg.norm(diff, axis=1)
+    reproj_error_mean = float(errs.mean())
+    print(f"[INFO] 重投影误差: 平均={reproj_error_mean:.5f}, 每点={errs}")
 
 
 def save_homography():
@@ -293,6 +323,11 @@ def save_homography():
         "img_points": img_points,
         "world_points": world_points,
         "image": img_path,
+        "use_ransac": use_ransac,
+        "reproj_error_mean": reproj_error_mean,
+        "birdview_scale": birdview_scale,
+        "birdview_size": birdview_size,
+        "birdview_margin": birdview_margin,
     }
     with open(H_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -300,7 +335,7 @@ def save_homography():
 
 
 def load_homography():
-    global homography, img_points, world_points
+    global homography, img_points, world_points, use_ransac, reproj_error_mean, birdview_scale, birdview_size
     if not os.path.exists(H_FILE):
         print(f"[WARN] 未找到文件 {H_FILE}")
         return
@@ -309,22 +344,132 @@ def load_homography():
     homography = np.array(data.get("homography"), dtype=np.float64)
     img_points = [tuple(pt) for pt in data.get("img_points", [])]
     world_points = [tuple(pt) for pt in data.get("world_points", [])]
-    print(f"[INFO] 已加载单应性与点数据。H=\n{homography}")
+    use_ransac = bool(data.get("use_ransac", False))
+    reproj_error_mean = data.get("reproj_error_mean", None)
+    birdview_scale = data.get("birdview_scale", None)
+    birdview_size = data.get("birdview_size", None)
+    print(
+        f"[INFO] 已加载单应性与点数据。H=\n{homography}\nRANSAC={use_ransac} Err={reproj_error_mean}"
+    )
 
 
 def reset_all():
-    global homography, img_points, world_points, box_start, box_end, last_box_world
+    global homography, img_points, world_points, box_start, box_end, last_box_world, reproj_error_mean, birdview_scale, birdview_size
     homography = None
     img_points = []
     world_points = []
     box_start = None
     box_end = None
     last_box_world = []
+    reproj_error_mean = None
+    birdview_scale = None
+    birdview_size = None
     print("[INFO] 已重置。")
 
 
+def remove_last_point():
+    if homography is not None:
+        print("[WARN] 已计算单应性后不允许撤销点。请 r 重置。")
+        return
+    if not img_points:
+        print("[WARN] 无点可撤销。")
+        return
+    removed = img_points.pop()
+    print(f"[INFO] 撤销点: {removed}")
+
+
+def compute_birdview_params():
+    """根据世界坐标点确定鸟瞰图缩放与尺寸。"""
+    global birdview_scale, birdview_size
+    if not world_points:
+        return
+    xs = [p[0] for p in world_points]
+    ys = [p[1] for p in world_points]
+    minx = min(xs)
+    maxx = max(xs)
+    miny = min(ys)
+    maxy = max(ys)
+    width_w = maxx - minx if maxx > minx else 1.0
+    height_w = maxy - miny if maxy > miny else (width_w if width_w > 0 else 1.0)
+    # 设定基础像素尺寸上限
+    target_max = 800
+    scale_candidate = target_max / max(width_w, height_w)
+    birdview_scale = scale_candidate
+    bw = int(width_w * birdview_scale) + 2 * birdview_margin
+    bh = int(height_w * birdview_scale) + 2 * birdview_margin
+    birdview_size = (bw, bh)
+
+
+def generate_birdview(show=True):
+    """生成鸟瞰图，通过 M = S * H 将原图变换到世界平面坐标栅格上。"""
+    if homography is None or not world_points:
+        print("[WARN] 无法生成鸟瞰图：需先计算单应性并有世界点。")
+        return None
+    compute_birdview_params()
+    if birdview_size is None:
+        print("[WARN] 鸟瞰参数未就绪。")
+        return None
+    (bw, bh) = birdview_size
+    xs = [p[0] for p in world_points]
+    ys = [p[1] for p in world_points]
+    minx = min(xs)
+    miny = min(ys)
+    # S: world -> birdview 像素
+    S = np.array(
+        [
+            [birdview_scale, 0, -minx * birdview_scale + birdview_margin],
+            [0, birdview_scale, -miny * birdview_scale + birdview_margin],
+            [0, 0, 1],
+        ],
+        dtype=np.float64,
+    )
+    M = S @ homography  # image -> birdview
+    if base_img is None:
+        print("[WARN] base_img 为 None，使用空白图生成鸟瞰图。")
+        blank_h = bh if bh > 0 else 720
+        blank_w = bw if bw > 0 else 1280
+        src_img = np.zeros((blank_h, blank_w, 3), dtype=np.uint8)
+    else:
+        src_img = base_img
+    bird = cv2.warpPerspective(src_img, M, (bw, bh))
+
+    # 标注原采集点在鸟瞰图位置
+    for (ix, iy), (wx, wy) in zip(img_points, world_points):
+        bx = int((wx - minx) * birdview_scale + birdview_margin)
+        by = int((wy - miny) * birdview_scale + birdview_margin)
+        cv2.circle(bird, (bx, by), 5, (0, 255, 0), -1)
+        cv2.putText(
+            bird,
+            f"{wx:.1f},{wy:.1f}",
+            (bx + 4, by - 4),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (0, 255, 0),
+            1,
+        )
+
+    # 标注当前框底边世界点
+    if last_box_world:
+        for wx, wy in last_box_world:
+            bx = int((wx - minx) * birdview_scale + birdview_margin)
+            by = int((wy - miny) * birdview_scale + birdview_margin)
+            cv2.circle(bird, (bx, by), 6, (0, 0, 255), -1)
+            cv2.putText(
+                bird,
+                f"{wx:.2f},{wy:.2f}",
+                (bx + 4, by - 6),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (0, 0, 255),
+                1,
+            )
+    if show:
+        cv2.imshow("BirdView", bird)
+    return bird
+
+
 def main_loop():
-    global display_img, base_img
+    global display_img, base_img, use_ransac
     cv2.namedWindow(WINDOW_NAME)
     cv2.setMouseCallback(WINDOW_NAME, mouse_callback)
     while True:
@@ -344,6 +489,13 @@ def main_loop():
             load_homography()
         elif key == ord("r"):
             reset_all()
+        elif key == ord("t"):
+            use_ransac = not use_ransac
+            print(f"[INFO] 切换 RANSAC={use_ransac}")
+        elif key == ord("z"):
+            remove_last_point()
+        elif key == ord("b"):
+            generate_birdview(show=True)
     cv2.destroyAllWindows()
 
 
