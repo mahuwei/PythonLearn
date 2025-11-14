@@ -72,6 +72,33 @@ box_start = None
 box_end = None
 last_box_world = []  # 保存最近一次投影结果 [(X,Y), ...]
 
+monitor_mode = False  # 是否正在采集监控区域
+monitor_img_pts = []  # 区域顶点（图像坐标）
+monitor_world_pts = []  # 区域顶点（世界坐标）
+MONITOR_COLOR = (0, 0, 255)  # 区域边框颜色
+MONITOR_FILL_ALPHA = 70  # 填充透明度 (0-255)
+
+
+def draw_monitor_region():
+    """在 display_img 上绘制监控区域（半透明填充 + 边）。"""
+    if not monitor_world_pts or not monitor_img_pts:
+        return
+    if len(monitor_img_pts) < 3:
+        return
+    poly = np.array(monitor_img_pts, dtype=np.int32)
+    overlay = display_img.copy()
+    cv2.fillPoly(overlay, [poly], MONITOR_COLOR)
+    # 叠加透明度
+    cv2.addWeighted(
+        overlay,
+        MONITOR_FILL_ALPHA / 255.0,
+        display_img,
+        1 - MONITOR_FILL_ALPHA / 255.0,
+        0,
+        display_img,
+    )
+    cv2.polylines(display_img, [poly], True, MONITOR_COLOR, 2)
+
 
 # 中文字体路径探测 (Windows 常见字体)
 DEFAULT_FONT_PATH = None
@@ -137,15 +164,15 @@ def draw_status():
     global display_img
     overlay = display_img.copy()
     h, w = overlay.shape[:2]
-    panel_h = 140
+    panel_h = 160
     cv2.rectangle(overlay, (0, 0), (w, panel_h), (0, 0, 0), -1)
     cv2.addWeighted(overlay, 0.65, display_img, 0.35, 0, display_img)
 
     status_lines = []
     status_lines.append(
-        "[操作] 左键采集点 | w 输入世界坐标 | s 保存 | l 加载 | r 重置 | 拖拽绘框 | q/ESC 退出"
+        "[操作] 左键采点 | w 输入世界点 | s 保存 | l 加载 | r 重置 | 拖框 | a 区域 | 右键结束 | b 鸟瞰 | q/ESC 退出"
     )
-    status_lines.append(f"[点数] 已采集 {len(img_points)} 个图像点")
+    status_lines.append(f"[点数] {len(img_points)}")
     if homography is not None:
         method = "RANSAC" if use_ransac else "Direct"
         err_txt = (
@@ -155,23 +182,20 @@ def draw_status():
     else:
         status_lines.append("[H] Not computed")
     if box_start and box_end:
-        status_lines.append(f"[框] {box_start} -> {box_end}")
+        status_lines.append(f"[框] {box_start}->{box_end}")
     if last_box_world:
         txt = ", ".join([f"({x:.2f},{y:.2f})" for x, y in last_box_world])
-        status_lines.append(f"[投影] 底边点: {txt}")
+        status_lines.append(f"[投影] 底边: {txt}")
+    if monitor_mode:
+        status_lines.append(
+            f"[区域采集中] 已点 {len(monitor_img_pts)} 个顶点 (右键结束)"
+        )
+    elif monitor_world_pts:
+        status_lines.append(f"[区域] 顶点数={len(monitor_world_pts)}")
 
-    # 中文文本采用 Pillow 绘制，保证正确显示
-    draw_text_lines_cn(
-        display_img,
-        status_lines,
-        x=10,
-        y=18,
-        dy=22,
-        font_size=18,
-        color=(255, 255, 255),
-    )
+    draw_text_lines_cn(display_img, status_lines, 10, 18, dy=22, font_size=18)
 
-    # 画采集点
+    # 采集点
     for idx, (u, v) in enumerate(img_points):
         cv2.circle(display_img, (u, v), 5, (0, 255, 255), -1)
         cv2.putText(
@@ -184,9 +208,12 @@ def draw_status():
             1,
         )
 
-    # 画拖拽框
+    # 框
     if box_start and box_end:
         cv2.rectangle(display_img, box_start, box_end, (0, 255, 0), 2)
+
+    # 监控区域
+    draw_monitor_region()
 
 
 def project_to_world(u, v):
@@ -240,13 +267,18 @@ def compute_box_ground_projection():
 def mouse_callback(event, x, y, flags, param):
     global dragging, box_start, box_end, display_img
     if event == cv2.EVENT_LBUTTONDOWN:
-        # 如果 homography 未就绪，优先采点；已就绪则进入框拖拽
-        if homography is None:
-            img_points.append((x, y))
+        if monitor_mode and homography is not None:
+            monitor_img_pts.append((x, y))
+            pw = project_to_world(x, y)
+            if pw:
+                monitor_world_pts.append(pw)
         else:
-            dragging = True
-            box_start = (x, y)
-            box_end = (x, y)
+            if homography is None:
+                img_points.append((x, y))
+            else:
+                dragging = True
+                box_start = (x, y)
+                box_end = (x, y)
     elif event == cv2.EVENT_MOUSEMOVE:
         if dragging and box_start is not None:
             box_end = (x, y)
@@ -255,6 +287,25 @@ def mouse_callback(event, x, y, flags, param):
             dragging = False
             box_end = (x, y)
             compute_box_ground_projection()
+    elif event == cv2.EVENT_RBUTTONDOWN:
+        # 结束监控区域采集
+        if monitor_mode:
+            if len(monitor_img_pts) >= 3:
+                print("[INFO] 监控区域采集完成。")
+            else:
+                print("[WARN] 顶点不足，已丢弃。")
+                monitor_img_pts.clear()
+                monitor_world_pts.clear()
+            set_monitor_mode(False)
+
+
+def set_monitor_mode(flag: bool):
+    global monitor_mode
+    monitor_mode = flag
+    if monitor_mode:
+        print("[INFO] 进入监控区域采集模式：左键添加顶点，右键结束。")
+    else:
+        print("[INFO] 退出监控区域采集模式。")
 
 
 def input_world_points():
@@ -328,6 +379,8 @@ def save_homography():
         "birdview_scale": birdview_scale,
         "birdview_size": birdview_size,
         "birdview_margin": birdview_margin,
+        "monitor_img_pts": monitor_img_pts,
+        "monitor_world_pts": monitor_world_pts,
     }
     with open(H_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -336,6 +389,7 @@ def save_homography():
 
 def load_homography():
     global homography, img_points, world_points, use_ransac, reproj_error_mean, birdview_scale, birdview_size
+    global monitor_img_pts, monitor_world_pts
     if not os.path.exists(H_FILE):
         print(f"[WARN] 未找到文件 {H_FILE}")
         return
@@ -348,13 +402,15 @@ def load_homography():
     reproj_error_mean = data.get("reproj_error_mean", None)
     birdview_scale = data.get("birdview_scale", None)
     birdview_size = data.get("birdview_size", None)
-    print(
-        f"[INFO] 已加载单应性与点数据。H=\n{homography}\nRANSAC={use_ransac} Err={reproj_error_mean}"
-    )
+    monitor_img_pts = [tuple(p) for p in data.get("monitor_img_pts", [])]
+    monitor_world_pts = [tuple(p) for p in data.get("monitor_world_pts", [])]
+    print(f"[INFO] 已加载。区域顶点={len(monitor_img_pts)}")
 
 
 def reset_all():
-    global homography, img_points, world_points, box_start, box_end, last_box_world, reproj_error_mean, birdview_scale, birdview_size
+    global homography, img_points, world_points, box_start, box_end, last_box_world
+    global reproj_error_mean, birdview_scale, birdview_size
+    global monitor_img_pts, monitor_world_pts, monitor_mode
     homography = None
     img_points = []
     world_points = []
@@ -364,6 +420,9 @@ def reset_all():
     reproj_error_mean = None
     birdview_scale = None
     birdview_size = None
+    monitor_img_pts = []
+    monitor_world_pts = []
+    monitor_mode = False
     print("[INFO] 已重置。")
 
 
@@ -401,7 +460,7 @@ def compute_birdview_params():
 
 
 def generate_birdview(show=True):
-    """生成鸟瞰图，通过 M = S * H 将原图变换到世界平面坐标栅格上。"""
+    """生成鸟瞰图并绘制监控区域。"""
     if homography is None or not world_points:
         print("[WARN] 无法生成鸟瞰图：需先计算单应性并有世界点。")
         return None
@@ -414,7 +473,6 @@ def generate_birdview(show=True):
     ys = [p[1] for p in world_points]
     minx = min(xs)
     miny = min(ys)
-    # S: world -> birdview 像素
     S = np.array(
         [
             [birdview_scale, 0, -minx * birdview_scale + birdview_margin],
@@ -423,53 +481,52 @@ def generate_birdview(show=True):
         ],
         dtype=np.float64,
     )
-    M = S @ homography  # image -> birdview
-    if base_img is None:
-        print("[WARN] base_img 为 None，使用空白图生成鸟瞰图。")
-        blank_h = bh if bh > 0 else 720
-        blank_w = bw if bw > 0 else 1280
-        src_img = np.zeros((blank_h, blank_w, 3), dtype=np.uint8)
-    else:
-        src_img = base_img
+    M = S @ homography
+    src_img = (
+        base_img if base_img is not None else np.zeros((720, 1280, 3), dtype=np.uint8)
+    )
     bird = cv2.warpPerspective(src_img, M, (bw, bh))
 
-    # 标注原采集点在鸟瞰图位置
+    # 监控区域绘制（世界点转鸟瞰）
+    if monitor_world_pts and len(monitor_world_pts) >= 3:
+        poly_b = []
+        for wx, wy in monitor_world_pts:
+            bx = int((wx - minx) * birdview_scale + birdview_margin)
+            by = int((wy - miny) * birdview_scale + birdview_margin)
+            poly_b.append([bx, by])
+        poly_b = np.array(poly_b, dtype=np.int32)
+        overlay = bird.copy()
+        cv2.fillPoly(overlay, [poly_b], MONITOR_COLOR)
+        cv2.addWeighted(
+            overlay,
+            MONITOR_FILL_ALPHA / 255.0,
+            bird,
+            1 - MONITOR_FILL_ALPHA / 255.0,
+            0,
+            bird,
+        )
+        cv2.polylines(bird, [poly_b], True, MONITOR_COLOR, 2)
+
+    # 采集点
     for (ix, iy), (wx, wy) in zip(img_points, world_points):
         bx = int((wx - minx) * birdview_scale + birdview_margin)
         by = int((wy - miny) * birdview_scale + birdview_margin)
         cv2.circle(bird, (bx, by), 5, (0, 255, 0), -1)
-        cv2.putText(
-            bird,
-            f"{wx:.1f},{wy:.1f}",
-            (bx + 4, by - 4),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.4,
-            (0, 255, 0),
-            1,
-        )
 
-    # 标注当前框底边世界点
+    # 框底边点
     if last_box_world:
         for wx, wy in last_box_world:
             bx = int((wx - minx) * birdview_scale + birdview_margin)
             by = int((wy - miny) * birdview_scale + birdview_margin)
             cv2.circle(bird, (bx, by), 6, (0, 0, 255), -1)
-            cv2.putText(
-                bird,
-                f"{wx:.2f},{wy:.2f}",
-                (bx + 4, by - 6),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (0, 0, 255),
-                1,
-            )
+
     if show:
         cv2.imshow("BirdView", bird)
     return bird
 
 
 def main_loop():
-    global display_img, base_img, use_ransac
+    global display_img, base_img, use_ransac, monitor_mode
     cv2.namedWindow(WINDOW_NAME)
     cv2.setMouseCallback(WINDOW_NAME, mouse_callback)
     while True:
@@ -496,6 +553,18 @@ def main_loop():
             remove_last_point()
         elif key == ord("b"):
             generate_birdview(show=True)
+        elif key == ord("a"):
+            if homography is None:
+                print("[WARN] 需先计算 H 才能标注区域。")
+            else:
+                if monitor_mode:
+                    # 退出采集（不强制封闭，右键更推荐）
+                    set_monitor_mode(False)
+                else:
+                    # 开始采集，清空旧点
+                    monitor_img_pts.clear()
+                    monitor_world_pts.clear()
+                    set_monitor_mode(True)
     cv2.destroyAllWindows()
 
 
