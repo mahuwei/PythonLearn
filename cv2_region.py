@@ -78,6 +78,51 @@ monitor_world_pts = []  # 区域顶点（世界坐标）
 MONITOR_COLOR = (0, 0, 255)  # 区域边框颜色
 MONITOR_FILL_ALPHA = 70  # 填充透明度 (0-255)
 
+last_box_world = []  # 保存最近一次投影结果 [(X,Y), ...]
+box_in_state = None  # 'in' | 'partial' | 'out' 或 None
+
+
+def _point_on_segment(px, py, x1, y1, x2, y2, eps=1e-6):
+    # 点到线段的最短距离是否近似为0（包含边界）
+    vx, vy = x2 - x1, y2 - y1
+    wx, wy = px - x1, py - y1
+    c1 = vx * wx + vy * wy
+    c2 = (-vx) * (px - x2) + (-vy) * (py - y2)
+    if c1 < 0 or c2 < 0:
+        # 距两端点的距离
+        d1 = (px - x1) ** 2 + (py - y1) ** 2
+        d2 = (px - x2) ** 2 + (py - y2) ** 2
+        return d1 <= eps or d2 <= eps
+    # 投影到线段的距离
+    seg_len2 = vx * vx + vy * vy + 1e-12
+    t = c1 / seg_len2
+    projx = x1 + t * vx
+    projy = y1 + t * vy
+    dist2 = (px - projx) ** 2 + (py - projy) ** 2
+    return dist2 <= eps
+
+
+def point_in_polygon_world(pt, poly):
+    """射线法判断点是否在世界坐标多边形内（含边界）。"""
+    if not poly or len(poly) < 3:
+        return False
+    x, y = pt
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        # 边界判定
+        if _point_on_segment(x, y, x1, y1, x2, y2):
+            return True
+        # 射线与边是否相交
+        cond = (y1 > y) != (y2 > y)
+        if cond:
+            x_int = (x2 - x1) * (y - y1) / (y2 - y1 + 1e-12) + x1
+            if x_int >= x:
+                inside = not inside
+    return inside
+
 
 def draw_monitor_region():
     """在 display_img 上绘制监控区域（半透明填充 + 边）。"""
@@ -164,7 +209,7 @@ def draw_status():
     global display_img
     overlay = display_img.copy()
     h, w = overlay.shape[:2]
-    panel_h = 160
+    panel_h = 180
     cv2.rectangle(overlay, (0, 0), (w, panel_h), (0, 0, 0), -1)
     cv2.addWeighted(overlay, 0.65, display_img, 0.35, 0, display_img)
 
@@ -181,6 +226,7 @@ def draw_status():
         status_lines.append(f"[H] Ready ({method}){err_txt}")
     else:
         status_lines.append("[H] Not computed")
+    # 框与区域状态
     if box_start and box_end:
         status_lines.append(f"[框] {box_start}->{box_end}")
     if last_box_world:
@@ -192,6 +238,9 @@ def draw_status():
         )
     elif monitor_world_pts:
         status_lines.append(f"[区域] 顶点数={len(monitor_world_pts)}")
+    if box_in_state:
+        state_cn = {"in": "在", "partial": "部分在", "out": "不在"}[box_in_state]
+        status_lines.append(f"[框区域判定] {state_cn}监控区域")
 
     draw_text_lines_cn(display_img, status_lines, 10, 18, dy=22, font_size=18)
 
@@ -208,9 +257,22 @@ def draw_status():
             1,
         )
 
-    # 框
+    # 根据判定绘制框颜色
+    rect_color = (0, 255, 0)
+    if box_in_state == "out":
+        rect_color = (0, 0, 255)
+    elif box_in_state == "partial":
+        rect_color = (0, 255, 255)
+
+    # 框与底边红线
     if box_start and box_end:
-        cv2.rectangle(display_img, box_start, box_end, (0, 255, 0), 2)
+        cv2.rectangle(display_img, box_start, box_end, rect_color, 2)
+        x1, y1 = box_start
+        x2, y2 = box_end
+        bottom = max(y1, y2)
+        left = min(x1, x2)
+        right = max(x1, x2)
+        cv2.line(display_img, (left, bottom), (right, bottom), (0, 0, 255), 2)
 
     # 监控区域
     draw_monitor_region()
@@ -229,39 +291,39 @@ def project_to_world(u, v):
 
 
 def compute_box_ground_projection():
-    """计算当前框底边三个点的世界坐标 (左/中/右)。"""
-    global last_box_world
+    """计算当前框底边三个点的世界坐标 (左/中/右)，并判定是否在监控区域内。"""
+    global last_box_world, box_in_state
     if homography is None or box_start is None or box_end is None:
         last_box_world = []
+        box_in_state = None
         return
     x1, y1 = box_start
     x2, y2 = box_end
-    # 规范化确保 y2 为底边（在图像坐标中通常 y 增大向下）
     bottom = max(y1, y2)
     left = min(x1, x2)
     right = max(x1, x2)
     mid = int((left + right) / 2)
     pts_img = [(left, bottom), (mid, bottom), (right, bottom)]
+
     world_list = []
     for u, v in pts_img:
         pw = project_to_world(u, v)
-        if pw is None:
-            continue
-        world_list.append(pw)
+        if pw is not None:
+            world_list.append(pw)
     last_box_world = world_list
 
-    # 在图像上标注
-    for (u, v), (X, Y) in zip(pts_img, world_list):
-        cv2.circle(display_img, (u, v), 5, (0, 0, 255), -1)
-        cv2.putText(
-            display_img,
-            f"{X:.2f},{Y:.2f}",
-            (u + 6, v - 6),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (0, 0, 255),
-            1,
+    # 监控区域判定
+    box_in_state = None
+    if monitor_world_pts and len(monitor_world_pts) >= 3 and world_list:
+        inside_cnt = sum(
+            1 for p in world_list if point_in_polygon_world(p, monitor_world_pts)
         )
+        if inside_cnt == len(world_list):
+            box_in_state = "in"
+        elif inside_cnt == 0:
+            box_in_state = "out"
+        else:
+            box_in_state = "partial"
 
 
 def mouse_callback(event, x, y, flags, param):
@@ -487,7 +549,7 @@ def generate_birdview(show=True):
     )
     bird = cv2.warpPerspective(src_img, M, (bw, bh))
 
-    # 监控区域绘制（世界点转鸟瞰）
+    # 监控区域绘制
     if monitor_world_pts and len(monitor_world_pts) >= 3:
         poly_b = []
         for wx, wy in monitor_world_pts:
@@ -513,12 +575,16 @@ def generate_birdview(show=True):
         by = int((wy - miny) * birdview_scale + birdview_margin)
         cv2.circle(bird, (bx, by), 5, (0, 255, 0), -1)
 
-    # 框底边点
+    # 框底边点与红线
+    ground_pixels = []
     if last_box_world:
         for wx, wy in last_box_world:
             bx = int((wx - minx) * birdview_scale + birdview_margin)
             by = int((wy - miny) * birdview_scale + birdview_margin)
+            ground_pixels.append((bx, by))
             cv2.circle(bird, (bx, by), 6, (0, 0, 255), -1)
+        if len(ground_pixels) >= 2:
+            cv2.line(bird, ground_pixels[0], ground_pixels[-1], (0, 0, 255), 2)
 
     if show:
         cv2.imshow("BirdView", bird)
